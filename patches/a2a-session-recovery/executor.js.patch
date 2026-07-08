@@ -1,0 +1,86 @@
+--- package/dist/inbound/executor.js	1985-10-26 17:15:00
++++ /Users/runkorean/.openclaw/extensions/a2a/dist/inbound/executor.js	2026-07-07 20:36:08
+@@ -2,6 +2,8 @@
+ //
+ // SPDX-License-Identifier: Apache-2.0
+ import * as path from "node:path";
++import * as fs from "node:fs";
++import * as os from "node:os";
+ import { LocalFileStore } from "@a2anet/a2a-utils";
+ import { dispatchInboundReplyWithBase } from "openclaw/plugin-sdk/inbound-reply-dispatch";
+ import { resolveOutboundMediaUrls } from "openclaw/plugin-sdk/reply-payload";
+@@ -201,6 +203,7 @@
+             const storePath = this.runtime.channel.session.resolveStorePath(this.config.session?.store, { agentId: this.agentId });
+             const artifactParts = [];
+             let dispatchError;
++            try {
+             await dispatchInboundReplyWithBase({
+                 cfg: this.config,
+                 channel: CHANNEL_ID,
+@@ -236,10 +239,65 @@
+                 },
+                 replyOptions: { abortSignal: abortController.signal },
+             });
++            } catch (dispatchThrow) {
++                dispatchError ??= dispatchThrow;
++            }
+             if (abortController.signal.aborted) {
+                 return;
+             }
+-            if (dispatchError) {
++            // Fallback: OpenClaw 2026.6.x delivers the agent reply via messaging
++            // tools rather than the legacy deliver() callback, so artifactParts can
++            // be empty even on a successful turn. The messaging-tool send also fails
++            // for the a2a channel and surfaces as a dispatchError — but the reply
++            // text is still recoverable from the session transcript, so attempt
++            // recovery BEFORE treating the dispatch error as fatal.
++            if (artifactParts.length === 0) {
++                try {
++                    const stateDir = process.env.OPENCLAW_STATE_DIR || path.join(os.homedir(), ".openclaw");
++                    const sessionsDir = path.join(stateDir, "agents", this.agentId, "sessions");
++                    const suffix = `topic-${effectiveContextId}.jsonl`;
++                    const files = fs.readdirSync(sessionsDir)
++                        .filter((f) => f.endsWith(suffix))
++                        .map((f) => ({ f, m: fs.statSync(path.join(sessionsDir, f)).mtimeMs }))
++                        .sort((a, b) => b.m - a.m);
++                    if (files.length > 0) {
++                        const lines = fs.readFileSync(path.join(sessionsDir, files[0].f), "utf-8").split("\n").filter(Boolean);
++                        const assistants = [];
++                        for (const line of lines) {
++                            let o;
++                            try { o = JSON.parse(line); } catch { continue; }
++                            const msg = (o && o.message) ? o.message : o;
++                            if (msg && msg.role === "assistant" && Array.isArray(msg.content)) assistants.push(msg);
++                        }
++                        let recovered = null;
++                        // 1) Prefer the last real assistant text block.
++                        for (let i = assistants.length - 1; i >= 0 && !recovered; i--) {
++                            const texts = assistants[i].content.filter((c) => c && c.type === "text" && c.text).map((c) => c.text);
++                            if (texts.length) recovered = texts.join("\n");
++                        }
++                        // 2) Fallback: the agent tried to deliver via a messaging tool whose
++                        //    send failed (a2a channel is not a valid target); the reply text
++                        //    still lives in that tool call's arguments. Recover it.
++                        const DELIVERY_TOOLS = new Set(["message", "sessions_send", "reply", "send", "send_message"]);
++                        for (let i = assistants.length - 1; i >= 0 && !recovered; i--) {
++                            for (const c of assistants[i].content) {
++                                if (!c || c.type !== "toolCall" || !DELIVERY_TOOLS.has(c.name)) continue;
++                                const a = c.arguments || {};
++                                const t = a.message ?? a.text ?? a.content ?? a.body ?? (Array.isArray(a.parts) ? a.parts.map((p) => p && p.text).filter(Boolean).join("\n") : null);
++                                if (typeof t === "string" && t.trim()) { recovered = t; break; }
++                            }
++                        }
++                        if (recovered) {
++                            artifactParts.push({ kind: "text", text: recovered });
++                            console.error(`[a2a] recovered reply from session transcript (${recovered.length} chars)`);
++                        }
++                    }
++                } catch (e) {
++                    console.error(`[a2a] session-transcript fallback failed: ${String(e)}`);
++                }
++            }
++            // Only surface the dispatch error if recovery produced nothing usable.
++            if (artifactParts.length === 0 && dispatchError) {
+                 throw dispatchError;
+             }
+             if (artifactParts.length === 0) {

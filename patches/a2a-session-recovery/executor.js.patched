@@ -1,0 +1,368 @@
+// SPDX-FileCopyrightText: 2025-present A2A Net <hello@a2anet.com>
+//
+// SPDX-License-Identifier: Apache-2.0
+import * as path from "node:path";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import { LocalFileStore } from "@a2anet/a2a-utils";
+import { dispatchInboundReplyWithBase } from "openclaw/plugin-sdk/inbound-reply-dispatch";
+import { resolveOutboundMediaUrls } from "openclaw/plugin-sdk/reply-payload";
+import { resolveThreadSessionKeys } from "openclaw/plugin-sdk/routing";
+const CHANNEL_ID = "a2a";
+const ANONYMOUS_SENDER_LABEL = "anonymous";
+const DEFAULT_CLIENT_ERROR_MESSAGE = "Something went wrong.";
+class AttachedFileRetrievalError extends Error {
+    constructor(cause) {
+        super("Attached file retrieval failed", { cause });
+        this.name = "AttachedFileRetrievalError";
+    }
+}
+/**
+ * Bridges inbound A2A protocol requests into OpenClaw's shared auto-reply pipeline.
+ */
+export class OpenClawExecutor {
+    taskExecutions = new Map();
+    agentId;
+    runtime;
+    config;
+    fileStore;
+    static isAbortLikeError(err) {
+        if (!(err instanceof Error)) {
+            return false;
+        }
+        if (err.name === "AbortError") {
+            return true;
+        }
+        const message = err.message.toLowerCase();
+        return (message.includes("aborted") ||
+            message.includes("canceled") ||
+            message.includes("cancelled"));
+    }
+    static isTimeoutLikeError(err) {
+        if (!(err instanceof Error)) {
+            return false;
+        }
+        if (err.name === "TimeoutError") {
+            return true;
+        }
+        const message = err.message.toLowerCase();
+        return message.includes("timed out") || message.includes("timeout");
+    }
+    static toClientErrorMessage(err) {
+        if (err instanceof AttachedFileRetrievalError) {
+            if (OpenClawExecutor.isAbortLikeError(err.cause)) {
+                return "The request was canceled.";
+            }
+            if (OpenClawExecutor.isTimeoutLikeError(err.cause)) {
+                return "The request timed out.";
+            }
+            return "The attached file could not be retrieved.";
+        }
+        if (OpenClawExecutor.isAbortLikeError(err)) {
+            return "The request was canceled.";
+        }
+        if (OpenClawExecutor.isTimeoutLikeError(err)) {
+            return "The request timed out.";
+        }
+        return DEFAULT_CLIENT_ERROR_MESSAGE;
+    }
+    constructor(params) {
+        this.agentId = params.agentId;
+        this.runtime = params.runtime;
+        this.config = params.config;
+        this.fileStore =
+            params.fileStore === null
+                ? null
+                : (params.fileStore ??
+                    new LocalFileStore(path.join(params.workspaceDir, "a2a", "inbound", "files")));
+    }
+    publishFinalStatusUpdate(params) {
+        const { eventBus, taskId, contextId, state, message } = params;
+        const status = {
+            state,
+            timestamp: new Date().toISOString(),
+            ...(message
+                ? {
+                    message: {
+                        kind: "message",
+                        messageId: crypto.randomUUID(),
+                        role: "agent",
+                        parts: [{ kind: "text", text: message }],
+                    },
+                }
+                : {}),
+        };
+        eventBus.publish({
+            kind: "status-update",
+            taskId,
+            contextId,
+            status,
+            final: true,
+        });
+    }
+    async execute(requestContext, eventBus) {
+        const { taskId, userMessage } = requestContext;
+        const effectiveContextId = requestContext.contextId ?? crypto.randomUUID();
+        const senderLabel = requestContext.context?.user?.userName ?? ANONYMOUS_SENDER_LABEL;
+        const abortController = new AbortController();
+        this.taskExecutions.set(taskId, {
+            controller: abortController,
+            eventBus,
+            contextId: effectiveContextId,
+        });
+        const textSegments = userMessage.parts
+            .filter((p) => p.kind === "text")
+            .map((p) => p.text);
+        const dataParts = userMessage.parts.filter((p) => p.kind === "data");
+        const hasFiles = userMessage.parts.some((p) => p.kind === "file");
+        const hasUsableFileContext = hasFiles && this.fileStore !== null;
+        if (textSegments.join("\n").trim().length === 0 &&
+            dataParts.length === 0 &&
+            !hasUsableFileContext) {
+            const errorMessage = {
+                kind: "message",
+                messageId: crypto.randomUUID(),
+                role: "agent",
+                parts: [{ kind: "text", text: "No text content in message" }],
+                contextId: effectiveContextId,
+            };
+            eventBus.publish(errorMessage);
+            eventBus.finished();
+            this.taskExecutions.delete(taskId);
+            return;
+        }
+        try {
+            const initialTask = {
+                kind: "task",
+                id: taskId,
+                contextId: effectiveContextId,
+                status: {
+                    state: "working",
+                    timestamp: new Date().toISOString(),
+                },
+                history: [userMessage],
+            };
+            eventBus.publish(initialTask);
+            let gatewayText = textSegments.join("\n");
+            if (dataParts.length > 0) {
+                gatewayText += "\n\n<data>\n";
+                for (const part of dataParts) {
+                    gatewayText += `<item>\n${JSON.stringify(part.data, null, 2)}\n</item>\n`;
+                }
+                gatewayText += "</data>";
+            }
+            let savedFilePaths = [];
+            if (this.fileStore && hasFiles) {
+                try {
+                    savedFilePaths = await this.fileStore.saveMessage(userMessage);
+                }
+                catch (err) {
+                    throw new AttachedFileRetrievalError(err);
+                }
+            }
+            if (savedFilePaths.length > 0) {
+                gatewayText += "\n\n<files>\n";
+                for (const filePath of savedFilePaths) {
+                    gatewayText += `<file>${filePath}</file>\n`;
+                }
+                gatewayText += "</files>";
+            }
+            const baseSessionKey = this.runtime.channel.routing.buildAgentSessionKey({
+                agentId: this.agentId,
+                channel: CHANNEL_ID,
+                peer: { kind: "direct", id: senderLabel },
+                dmScope: "per-peer",
+            });
+            const { sessionKey, parentSessionKey } = resolveThreadSessionKeys({
+                baseSessionKey,
+                threadId: effectiveContextId,
+                parentSessionKey: baseSessionKey,
+            });
+            const finalizedCtx = this.runtime.channel.reply.finalizeInboundContext({
+                Body: gatewayText,
+                BodyForAgent: gatewayText,
+                RawBody: gatewayText,
+                CommandBody: gatewayText,
+                BodyForCommands: gatewayText,
+                From: `a2a:${senderLabel}`,
+                To: `a2a:${this.agentId}`,
+                SessionKey: sessionKey,
+                SenderId: `a2a:${senderLabel}`,
+                SenderName: senderLabel,
+                Provider: CHANNEL_ID,
+                Surface: CHANNEL_ID,
+                ChatType: "direct",
+                ConversationLabel: effectiveContextId,
+                MessageThreadId: effectiveContextId,
+                ParentSessionKey: parentSessionKey,
+                InputProvenance: { kind: "external_user", sourceChannel: CHANNEL_ID },
+                ForceSenderIsOwnerFalse: true,
+                Timestamp: Date.now(),
+                CommandAuthorized: false,
+            });
+            const storePath = this.runtime.channel.session.resolveStorePath(this.config.session?.store, { agentId: this.agentId });
+            const artifactParts = [];
+            let dispatchError;
+            try {
+            await dispatchInboundReplyWithBase({
+                cfg: this.config,
+                channel: CHANNEL_ID,
+                route: { agentId: this.agentId, sessionKey },
+                storePath,
+                ctxPayload: finalizedCtx,
+                core: {
+                    channel: {
+                        session: this.runtime.channel.session,
+                        reply: this.runtime.channel.reply,
+                    },
+                },
+                deliver: async (payload) => {
+                    if (abortController.signal.aborted) {
+                        return;
+                    }
+                    if (payload.text) {
+                        artifactParts.push({ kind: "text", text: payload.text });
+                    }
+                    for (const url of resolveOutboundMediaUrls(payload)) {
+                        artifactParts.push({
+                            kind: "file",
+                            file: { uri: url },
+                        });
+                    }
+                },
+                onRecordError: (err) => {
+                    console.error(`[a2a] failed recording inbound session: ${String(err)}`);
+                },
+                onDispatchError: (err, info) => {
+                    dispatchError ??= err;
+                    console.error(`[a2a] failed dispatching ${info.kind} reply: ${String(err)}`);
+                },
+                replyOptions: { abortSignal: abortController.signal },
+            });
+            } catch (dispatchThrow) {
+                dispatchError ??= dispatchThrow;
+            }
+            if (abortController.signal.aborted) {
+                return;
+            }
+            // Fallback: OpenClaw 2026.6.x delivers the agent reply via messaging
+            // tools rather than the legacy deliver() callback, so artifactParts can
+            // be empty even on a successful turn. The messaging-tool send also fails
+            // for the a2a channel and surfaces as a dispatchError — but the reply
+            // text is still recoverable from the session transcript, so attempt
+            // recovery BEFORE treating the dispatch error as fatal.
+            if (artifactParts.length === 0) {
+                try {
+                    const stateDir = process.env.OPENCLAW_STATE_DIR || path.join(os.homedir(), ".openclaw");
+                    const sessionsDir = path.join(stateDir, "agents", this.agentId, "sessions");
+                    const suffix = `topic-${effectiveContextId}.jsonl`;
+                    const files = fs.readdirSync(sessionsDir)
+                        .filter((f) => f.endsWith(suffix))
+                        .map((f) => ({ f, m: fs.statSync(path.join(sessionsDir, f)).mtimeMs }))
+                        .sort((a, b) => b.m - a.m);
+                    if (files.length > 0) {
+                        const lines = fs.readFileSync(path.join(sessionsDir, files[0].f), "utf-8").split("\n").filter(Boolean);
+                        const assistants = [];
+                        for (const line of lines) {
+                            let o;
+                            try { o = JSON.parse(line); } catch { continue; }
+                            const msg = (o && o.message) ? o.message : o;
+                            if (msg && msg.role === "assistant" && Array.isArray(msg.content)) assistants.push(msg);
+                        }
+                        let recovered = null;
+                        // 1) Prefer the last real assistant text block.
+                        for (let i = assistants.length - 1; i >= 0 && !recovered; i--) {
+                            const texts = assistants[i].content.filter((c) => c && c.type === "text" && c.text).map((c) => c.text);
+                            if (texts.length) recovered = texts.join("\n");
+                        }
+                        // 2) Fallback: the agent tried to deliver via a messaging tool whose
+                        //    send failed (a2a channel is not a valid target); the reply text
+                        //    still lives in that tool call's arguments. Recover it.
+                        const DELIVERY_TOOLS = new Set(["message", "sessions_send", "reply", "send", "send_message"]);
+                        for (let i = assistants.length - 1; i >= 0 && !recovered; i--) {
+                            for (const c of assistants[i].content) {
+                                if (!c || c.type !== "toolCall" || !DELIVERY_TOOLS.has(c.name)) continue;
+                                const a = c.arguments || {};
+                                const t = a.message ?? a.text ?? a.content ?? a.body ?? (Array.isArray(a.parts) ? a.parts.map((p) => p && p.text).filter(Boolean).join("\n") : null);
+                                if (typeof t === "string" && t.trim()) { recovered = t; break; }
+                            }
+                        }
+                        if (recovered) {
+                            artifactParts.push({ kind: "text", text: recovered });
+                            console.error(`[a2a] recovered reply from session transcript (${recovered.length} chars)`);
+                        }
+                    }
+                } catch (e) {
+                    console.error(`[a2a] session-transcript fallback failed: ${String(e)}`);
+                }
+            }
+            // Only surface the dispatch error if recovery produced nothing usable.
+            if (artifactParts.length === 0 && dispatchError) {
+                throw dispatchError;
+            }
+            if (artifactParts.length === 0) {
+                this.publishFinalStatusUpdate({
+                    eventBus,
+                    taskId,
+                    contextId: effectiveContextId,
+                    state: "failed",
+                    message: DEFAULT_CLIENT_ERROR_MESSAGE,
+                });
+                eventBus.finished();
+                return;
+            }
+            const artifactUpdate = {
+                kind: "artifact-update",
+                taskId,
+                contextId: effectiveContextId,
+                artifact: {
+                    artifactId: crypto.randomUUID(),
+                    parts: artifactParts,
+                },
+            };
+            eventBus.publish(artifactUpdate);
+            this.publishFinalStatusUpdate({
+                eventBus,
+                taskId,
+                contextId: effectiveContextId,
+                state: "completed",
+            });
+            eventBus.finished();
+        }
+        catch (err) {
+            if (abortController.signal.aborted) {
+                return;
+            }
+            console.error(`[a2a] task ${taskId} failed`, err);
+            this.publishFinalStatusUpdate({
+                eventBus,
+                taskId,
+                contextId: effectiveContextId,
+                state: "failed",
+                message: OpenClawExecutor.toClientErrorMessage(err),
+            });
+            eventBus.finished();
+        }
+        finally {
+            this.taskExecutions.delete(taskId);
+        }
+    }
+    async cancelTask(taskId, eventBus) {
+        const executionState = this.taskExecutions.get(taskId);
+        if (!executionState) {
+            return;
+        }
+        executionState.controller.abort();
+        const targetEventBus = executionState.eventBus ?? eventBus;
+        this.publishFinalStatusUpdate({
+            eventBus: targetEventBus,
+            taskId,
+            contextId: executionState.contextId,
+            state: "canceled",
+            message: "The request was canceled.",
+        });
+        targetEventBus.finished();
+        this.taskExecutions.delete(taskId);
+    }
+}
+//# sourceMappingURL=executor.js.map
